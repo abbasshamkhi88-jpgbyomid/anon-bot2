@@ -1,0 +1,224 @@
+# anon_bot.py
+import logging
+import os
+import time
+import aiosqlite
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes, CallbackQueryHandler, MessageHandler, filters
+
+# config from env
+BOT_TOKEN = os.getenv(" 7886115466:AAGLXX6lDLv5T_B2Q1zzvNt7eKu14e0Jd5A ")  
+ADMIN_ID = 07735128002 int(os.getenv("ADMIN_ID", "07735128002"))  
+# logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(name)
+
+DB_FILE = "anon_bot.db"
+RATE_LIMIT_PER_HOUR = 6  
+MAX_MESSAGE_LENGTH = 1000  
+
+async def init_db():
+    async with aiosqlite.connect(DB_FILE) as db:
+        await db.executescript("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            allow_anon INTEGER DEFAULT 0,
+            last_seen INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sender_id INTEGER,
+            recipient_id INTEGER,
+            text TEXT,
+            ts INTEGER,
+            reported INTEGER DEFAULT 0
+        );
+        """)
+        await db.commit()
+
+async def register_user_db(user):
+    async with aiosqlite.connect(DB_FILE) as db:
+        await db.execute(
+            "INSERT OR REPLACE INTO users (user_id, username, allow_anon, last_seen) VALUES (?, ?, COALESCE((SELECT allow_anon FROM users WHERE user_id=?),0), ?)",
+            (user.id, (user.username or "").lower(), user.id, int(time.time()))
+        )
+        await db.commit()
+
+async def set_allow_anon(user_id, allow):
+    async with aiosqlite.connect(DB_FILE) as db:
+        await db.execute("UPDATE users SET allow_anon = ? WHERE user_id = ?", (1 if allow else 0, user_id))
+        await db.commit()
+
+async def get_user_by_username(username):
+    username = (username or "").lstrip("@").lower()
+    async with aiosqlite.connect(DB_FILE) as db:
+        cur = await db.execute("SELECT user_id, username, allow_anon FROM users WHERE username = ?", (username,))
+        row = await cur.fetchone()
+        return row
+
+async def count_sent_last_hour(sender_id):
+    cutoff = int(time.time()) - 3600
+    async with aiosqlite.connect(DB_FILE) as db:
+        cur = await db.execute("SELECT COUNT(*) FROM messages WHERE sender_id = ? AND ts > ?", (sender_id, cutoff))
+        row = await cur.fetchone()
+        return row[0] if row else 0
+
+async def store_message(sender_id, recipient_id, text):
+    ts = int(time.time())
+    async with aiosqlite.connect(DB_FILE) as db:
+        cur = await db.execute("INSERT INTO messages (sender_id, recipient_id, text, ts) VALUES (?, ?, ?, ?)",
+                               (sender_id, recipient_id, text, ts))
+        await db.commit()
+        return cur.lastrowid
+
+async def mark_reported(message_id):
+    async with aiosqlite.connect(DB_FILE) as db:
+        await db.execute("UPDATE messages SET reported = 1 WHERE id = ?", (message_id,))
+        await db.commit()
+
+# Handlers
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    await register_user_db(user)
+    text = (
+        "هلا. هذا بوت للإرسال المجهول.\n\n"
+        "الأوامر:\n"
+        "/allowanon - تفعيل استقبال رسائل مجهولة\n"
+        "/disableanon - إيقاف استقبال رسائل مجهولة\n"
+        "/anon <username> <نص> - أرسل رسالة مجهولة لمستخدم (الاسم بدون @ أو بـ@)\n"
+        "/report <message_id> - بلّغ عن رسالة (لو استلمتها)\n"
+        "/me - يظهر معلوماتك المسجلة\n"
+    )
+    await update.message.reply_text(text)
+
+async def me_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    await register_user_db(user)
+    await update.message.reply_text(f"أنت: {user.id}\nاسم المستخدم: @{user.username if user.username else '(ما عندك اسم)'}")
+
+async def allowanon_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    await register_user_db(user)
+    await set_allow_anon(user.id, True)
+    await update.message.reply_text("تم تفعيل استقبال الرسائل المجهولة. تقدر توقفها ب/disableanon")
+
+async def disableanon_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    await register_user_db(user)
+    await set_allow_anon(user.id, False)
+    await update.message.reply_text("تم إيقاف استقبال الرسائل المجهولة.")
+
+async def anon_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    await register_user_db(user)
+    args = context.args
+    if not args or len(args) < 2:
+        await update.message.reply_text("طريقة الاستخدام: /anon <username> <نص الرسالة>")
+        return
+    target = args[0].lstrip("@")
+    text = " ".join(args[1:])
+    if len(text) > MAX_MESSAGE_LENGTH:
+        await update.message.reply_text("الرسالة طويلة جدًا.")
+        return
+    row = await get_user_by_username(target)
+    if not row:
+        await update.message.reply_text("المستخدم غير مسجل أو اسم المستخدم غلط.")
+        return
+    recipient_id, _, allow_anon = row
+    if not allow_anon:
+        await update.message.reply_text("المستخدم لم يفعّل استقبال الرسائل المجهولة.")
+        return
+    # rate limit
+    sent_count = await count_sent_last_hour(user.id)
+    if sent_count >= RATE_LIMIT_PER_HOUR:
+        await update.message.reply_text("وصلت الحدّ الأقصى للرسائل المجهولة خلال الساعة.")
+        return
+    # store and send
+    msg_id = await store_message(user.id, recipient_id, text)
+    # send to recipient (no info about sender)
+    kb = InlineKeyboardMarkup.from_row([
+        InlineKeyboardButton("📣 بلّغ عن الرسالة", callback_data=f"report:{msg_id}")
+    ])
+    try:
+        await context.bot.send_message(chat_id=recipient_id, text=f"📨 رسالة مجهولة وصلتك:\n\n{text}\n\n(رقم الرسالة: {msg_id})", reply_markup=kb)
+        await update.message.reply_text("تم الإرسال (مجهول).")
+    except Exception as e:
+        logger.exception("Failed to deliver")
+        await update.message.reply_text("فشل الإرسال: المستلم لم يتواصل مع البوت أو حظر البوت.")
+
+async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data or ""
+    if data.startswith("report:"):
+        try:
+            message_id = int(data.split(":",1)[1])
+        except:
+            await query.edit_message_text("خطأ في معرفة رقم الرسالة.")
+            return
+        await mark_reported(message_id)
+        await query.edit_message_text("تم إرسال البلاغ للإدارة. شكراً.")
+        if ADMIN_ID:
+            # notify admin with details
+            async with aiosqlite.connect(DB_FILE) as db:
+                cur = await db.execute("SELECT sender_id, recipient_id, text, ts FROM messages WHERE id = ?", (message_id,))
+                row = await cur.fetchone()
+            if row:
+                sender_id, recipient_id, text, ts = row
+                ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+                await context.bot.send_message(ADMIN_ID,
+                                               f"بلاغ عن رسالة #{message_id}\nمرسل_id: {sender_id}\nمستلم_id: {recipient_id}\nوقت: {ts_str}\nنص: {text}")
+        return
+
+async def report_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("استخدم: /report <message_id>")
+        return
+    try:
+        mid = int(context.args[0])
+    except:
+        await update.message.reply_text("رقم الرسالة غير صحيح.")
+        return
+    await mark_reported(mid)
+    await update.message.reply_text("تم البلاغ. الإدارة ستراجع الرسالة.")
+
+if ADMIN_ID:
+        # fetch info
+        async with aiosqlite.connect(DB_FILE) as db:
+            cur = await db.execute("SELECT sender_id, recipient_id, text, ts FROM messages WHERE id = ?", (mid,))
+            row = await cur.fetchone()
+        if row:
+            sender_id, recipient_id, text, ts = row
+            ts_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+            await context.bot.send_message(ADMIN_ID,
+                                           f"بلاغ (يدوياً) عن رسالة #{mid}\nمرسل_id: {sender_id}\nمستلم_id: {recipient_id}\nوقت: {ts_str}\nنص: {text}")
+
+async def unknown(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text("أمر غير معروف. استخدم /start للبدء.")
+
+def main():
+    if not BOT_TOKEN:
+        print("7886115466:AAGLXX6lDLv5T_B2Q1zzvNt7eKu14e0Jd5A")
+        return
+    import asyncio
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+
+    # create DB
+    import asyncio as _a
+    _a.get_event_loop().run_until_complete(init_db())
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("me", me_cmd))
+    app.add_handler(CommandHandler("allowanon", allowanon_cmd))
+    app.add_handler(CommandHandler("disableanon", disableanon_cmd))
+    app.add_handler(CommandHandler("anon", anon_cmd))
+    app.add_handler(CommandHandler("report", report_cmd))
+    app.add_handler(CallbackQueryHandler(callback_query_handler))
+    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, unknown))
+
+    print("المشروع شغّال...")
+    app.run_polling()
+
+if name == "main":
+    main()
